@@ -5,8 +5,6 @@ in tests/fixtures/, so they run without network access. One test uses
 synthetic laps with known parameters.
 """
 
-from pathlib import Path
-
 import numpy as np
 import pandas as pd
 import pytest
@@ -20,18 +18,6 @@ from calibration.fit import (
     calibrate_from_session,
 )
 from strategy.models import Weather
-
-FIXTURE_PATH = Path(__file__).parent / "fixtures" / "bahrain_2023_race_laps.pkl"
-
-
-@pytest.fixture(scope="module")
-def laps():
-    return pd.read_pickle(FIXTURE_PATH)
-
-
-@pytest.fixture(scope="module")
-def clean(laps):
-    return clean_laps(laps)
 
 
 def test_clean_laps_drops_pit_and_inaccurate_laps(laps, clean):

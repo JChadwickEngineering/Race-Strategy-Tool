@@ -273,7 +273,7 @@ leaning on them.
 
 ### Data and tests
 
-`tests/fixtures/bahrain_2023_race_laps.pkl` holds laps for 5 drivers from the
+`tests/fixtures/bahrain_2023_race_laps.csv` holds laps for 5 drivers from the
 2023 Bahrain Grand Prix, so the calibration and backtest tests run without
 network access. The data comes from the F1 live timing feed through FastF1.
 Formula 1 timing data is not covered by this project's code licence. Check the
@@ -307,6 +307,7 @@ strategy/
     monte_carlo.py        simulate_strategy, compare_strategies, undercut_probability
 calibration/
     fastf1_loader.py      fetches a FastF1 session and filters its laps
+    lap_csv.py            reads and writes lap data as CSV, for the test fixture
     fit.py                fits TyreCompound and RaceUncertainty from lap data
     backtest.py           lap prediction and strategy plausibility checks
 gui/

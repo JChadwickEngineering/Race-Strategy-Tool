@@ -9,19 +9,7 @@ from calibration.backtest import (
     run_backtest,
     strategy_backtest,
 )
-from calibration.fastf1_loader import clean_laps
 from calibration.fit import calibrate_from_session
-from tests.test_calibration import FIXTURE_PATH
-
-
-@pytest.fixture(scope="module")
-def laps():
-    return pd.read_pickle(FIXTURE_PATH)
-
-
-@pytest.fixture(scope="module")
-def clean(laps):
-    return clean_laps(laps)
 
 
 def synthetic_session(n_drivers=4, wear=None, pace=None, fuel_slope=-0.05, driver_offsets=None):
