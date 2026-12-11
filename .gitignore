@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+.fastf1_cache/
+
+# Personal CV material, not part of the project
+CV_Project_Summary.md
