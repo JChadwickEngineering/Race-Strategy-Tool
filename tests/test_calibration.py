@@ -1,6 +1,8 @@
-"""Tests the calibration fit against a trimmed, real FastF1 lap dataset
-(2023 Bahrain GP, 5 drivers) saved offline in tests/fixtures/ — no network
-access required to run these.
+"""Tests for the calibration fit.
+
+Most tests use a trimmed set of real laps (2023 Bahrain GP, 5 drivers) saved
+in tests/fixtures/, so they run without network access. One test uses
+synthetic laps with known parameters.
 """
 
 from pathlib import Path
@@ -9,7 +11,7 @@ import pandas as pd
 import pytest
 
 from calibration.fastf1_loader import clean_laps
-from calibration.fit import calibrate_from_session, MIN_LAPS_PER_COMPOUND
+from calibration.fit import MIN_LAPS_PER_COMPOUND, _fit_pace_and_wear, calibrate_from_session
 from strategy.models import Weather
 
 FIXTURE_PATH = Path(__file__).parent / "fixtures" / "bahrain_2023_race_laps.pkl"
@@ -46,27 +48,22 @@ def test_fitted_compounds_are_physically_plausible(laps, clean):
     soft = calibration.compounds["SOFT"].compound
     hard = calibration.compounds["HARD"].compound
 
-    # Soft is the reference (fastest) compound at zero pace_delta by
-    # construction; hard should be slower when fresh.
+    # Soft is the fastest compound, so its pace_delta is 0 by construction.
     assert hard.pace_delta > soft.pace_delta
-    # Wear rates should both be positive (lap time gets worse with age) and
-    # within a plausible range for an F1 stint — but with only 5 drivers'
-    # worth of one race, there isn't enough data to reliably assert soft
-    # degrades *faster* than hard; that's checked against known ground
-    # truth in test_fit_recovers_known_parameters_from_synthetic_data below.
+    # Both wear rates should be positive and in a plausible range. Five
+    # drivers is too little data to assert that soft wears faster than hard.
+    # test_fit_recovers_known_parameters_from_synthetic_data checks the fit
+    # against known values instead.
     assert 0.0 < soft.wear_rate < 0.5
     assert 0.0 < hard.wear_rate < 0.5
 
 
 def test_fit_recovers_known_parameters_from_synthetic_data():
-    """Correctness check for the regression itself: fabricate noiseless lap
-    data with known ground-truth pace, wear rate and fuel slope, and verify
-    the combined OLS fit recovers them exactly. This is what proves the fit
-    correctly separates fuel burn-off from tyre wear, which the real-data
-    tests above can't isolate on their own.
-    """
-    from calibration.fit import _fit_pace_and_wear
+    """Fit noiseless laps built from known pace, wear rates and fuel slope.
 
+    The fit should return those values exactly. This shows it separates fuel
+    burn-off from tyre wear, which the real data cannot show on its own.
+    """
     true_pace = {"SOFT": 90.0, "HARD": 91.0}
     true_wear = {"SOFT": 0.10, "HARD": 0.03}
     true_fuel_slope = -0.05
@@ -75,7 +72,7 @@ def test_fit_recovers_known_parameters_from_synthetic_data():
     for compound, pace in true_pace.items():
         wear = true_wear[compound]
         for lap_number in range(1, 31):
-            age = (lap_number - 1) % 20  # non-linear in lap_number, so distinguishable from the fuel term
+            age = (lap_number - 1) % 20  # not linear in lap_number, so the fuel term can be told apart
             lap_time = pace + wear * age + true_fuel_slope * lap_number
             rows.append({
                 "Compound": compound, "LapNumber": float(lap_number),
@@ -91,8 +88,7 @@ def test_fit_recovers_known_parameters_from_synthetic_data():
     assert wear["HARD"] == pytest.approx(true_wear["HARD"], abs=1e-6)
     assert fuel_slope == pytest.approx(true_fuel_slope, abs=1e-6)
     assert residual_std < 1e-6
-    # With zero noise the coefficients are exactly determined, so their
-    # standard errors should collapse to ~0 too.
+    # With no noise the coefficients are exact, so their standard errors are about 0.
     assert wear_se["SOFT"] < 1e-6
     assert wear_se["HARD"] < 1e-6
 
@@ -115,12 +111,10 @@ def test_to_uncertainty_keys_by_titlecased_compound_name(laps, clean):
     assert uncertainty.pit_stop_std == pytest.approx(calibration.pit_stop_loss_std)
 
 
-def test_fuel_effect_is_negative():
-    # Laps should get quicker through the race as fuel burns off — a
-    # sanity check that the fuel term isn't just absorbing noise.
-    laps_df = pd.read_pickle(FIXTURE_PATH)
-    clean_df = clean_laps(laps_df)
-    calibration = calibrate_from_session(laps_df, clean_df)
+def test_fuel_effect_is_negative(laps, clean):
+    # Laps get quicker as fuel burns off. A positive slope would mean the
+    # fuel term is absorbing something else.
+    calibration = calibrate_from_session(laps, clean)
     assert calibration.fuel_effect_s_per_lap < 0
 
 

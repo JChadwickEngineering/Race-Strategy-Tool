@@ -1,25 +1,31 @@
-"""Monte Carlo tab: risk profile of the optimal strategy, head-to-head win
+"""Monte Carlo tab: spread of race times for the optimal strategy, its win
 probability against the runner-up, and an undercut calculator.
 
-Uses the deterministic optimizer's own output as its starting point — run
-the optimizer first (left panel), then use this tab to see how that result
-holds up once tyre wear, driver pace and pit stop execution are treated as
-random rather than fixed.
+Run the optimiser first. This tab starts from its ranked strategies and
+re-runs them with random tyre wear, lap-to-lap pace and pit stop time.
 """
 
 import numpy as np
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QGroupBox, QFormLayout, QSpinBox,
-    QDoubleSpinBox, QComboBox, QPushButton, QLabel, QScrollArea,
+    QComboBox,
+    QDoubleSpinBox,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QScrollArea,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
 )
 
-from strategy.uncertainty import RaceUncertainty
-from strategy.monte_carlo import simulate_strategy, compare_strategies, undercut_probability
 from gui.widgets import MplCanvas
+from strategy.monte_carlo import compare_strategies, simulate_strategy, undercut_probability
+from strategy.uncertainty import RaceUncertainty
 
-# A single reasonable default uncertainty profile. Exposing every std dev
-# as its own GUI control would be a lot of clutter for what it adds at
-# this stage — see README for how to widen these if you have real data.
+# Used until a FastF1 session is calibrated. Only the two race-wide noise terms
+# are set, so tyre wear is not random here. The values are illustrative.
 DEFAULT_UNCERTAINTY = RaceUncertainty(lap_time_noise_std=0.15, pit_stop_std=1.5)
 
 
@@ -45,10 +51,8 @@ class MonteCarloPanel(QWidget):
         layout.addWidget(self._build_undercut_group())
         layout.addStretch()
 
-    # -- widget construction -------------------------------------------------
-
     def _build_risk_profile_group(self) -> QGroupBox:
-        group = QGroupBox("Risk Profile — Optimal Strategy")
+        group = QGroupBox("Risk Profile: Optimal Strategy")
         group_layout = QVBoxLayout(group)
 
         controls = QHBoxLayout()
@@ -67,13 +71,13 @@ class MonteCarloPanel(QWidget):
         self.risk_chart = MplCanvas(height=3)
         group_layout.addWidget(self.risk_chart)
 
-        self.risk_label = QLabel("Run the optimizer, then simulate to see the time distribution.")
+        self.risk_label = QLabel("Run the optimiser, then simulate to see the time distribution.")
         self.risk_label.setWordWrap(True)
         group_layout.addWidget(self.risk_label)
         return group
 
     def _build_comparison_group(self) -> QGroupBox:
-        group = QGroupBox("Win Probability — Optimal vs. Runner-Up")
+        group = QGroupBox("Win Probability: Optimal vs. Runner-Up")
         group_layout = QVBoxLayout(group)
 
         self.compare_button = QPushButton("Compare Top 2 Strategies")
@@ -125,14 +129,11 @@ class MonteCarloPanel(QWidget):
         form.addRow(self.undercut_label)
         return group
 
-    # -- context from the deterministic optimizer -----------------------------
-
     def set_context(self, strategies, conditions, compounds, uncertainty=None):
-        """Called by MainWindow after the deterministic optimizer runs.
+        """Store the optimiser's output. MainWindow calls this after every optimiser run.
 
-        `uncertainty` overrides the default when a FastF1 calibration has
-        fitted one from real data (see gui.input_panel.apply_calibration);
-        otherwise the illustrative DEFAULT_UNCERTAINTY is kept.
+        `uncertainty` is the fitted one from a FastF1 session, if there is
+        one. Otherwise DEFAULT_UNCERTAINTY is used.
         """
         self.strategies = strategies
         self.conditions = conditions
@@ -150,11 +151,9 @@ class MonteCarloPanel(QWidget):
     def _compound_by_name(self, name: str):
         return next((c for c in self.compounds if c.name == name), None)
 
-    # -- actions ---------------------------------------------------------------
-
     def run_risk_profile(self):
         if not self.strategies or self.conditions is None:
-            self.risk_label.setText("Run the optimizer first.")
+            self.risk_label.setText("Run the optimiser first.")
             return
 
         strategy = self.strategies[0]
@@ -171,21 +170,20 @@ class MonteCarloPanel(QWidget):
         self.risk_chart.fig.tight_layout()
         self.risk_chart.draw()
 
-        mean, std = float(np.mean(times)), float(np.std(times))
         p10, p50, p90 = (float(v) for v in np.percentile(times, [10, 50, 90]))
         self.risk_label.setText(
-            f"Mean: {mean:.2f}s | Std: {std:.2f}s | P10: {p10:.2f}s | P50: {p50:.2f}s | "
-            f"P90: {p90:.2f}s (deterministic point estimate: {strategy.total_time:.2f}s)"
+            f"Mean: {np.mean(times):.2f}s | Std: {np.std(times):.2f}s | P10: {p10:.2f}s | "
+            f"P50: {p50:.2f}s | P90: {p90:.2f}s (deterministic estimate: {strategy.total_time:.2f}s)"
         )
 
     def run_comparison(self):
         if len(self.strategies) < 2 or self.conditions is None:
-            self.compare_label.setText("Run the optimizer first — need at least 2 ranked strategies.")
+            self.compare_label.setText("Run the optimiser first. This needs at least 2 ranked strategies.")
             return
 
         strategy_a, strategy_b = self.strategies[0], self.strategies[1]
         comparison = compare_strategies(strategy_a, strategy_b, self.conditions, self.uncertainty,
-                                         n_sims=self.n_sims.value())
+                                        n_sims=self.n_sims.value())
 
         ax = self.compare_chart.axes
         ax.clear()
@@ -204,22 +202,22 @@ class MonteCarloPanel(QWidget):
         )
 
     def run_undercut(self):
-        old_c = self._compound_by_name(self.defender_old_compound.currentText())
-        attacker_c = self._compound_by_name(self.attacker_compound.currentText())
-        defender_c = self._compound_by_name(self.defender_new_compound.currentText())
+        old_compound = self._compound_by_name(self.defender_old_compound.currentText())
+        attacker_compound = self._compound_by_name(self.attacker_compound.currentText())
+        defender_compound = self._compound_by_name(self.defender_new_compound.currentText())
 
-        if not (old_c and attacker_c and defender_c) or self.conditions is None:
-            self.undercut_label.setText("Run the optimizer first to load compounds and race conditions.")
+        if not (old_compound and attacker_compound and defender_compound) or self.conditions is None:
+            self.undercut_label.setText("Run the optimiser first to load the compounds and race conditions.")
             return
 
         result = undercut_probability(
-            old_compound=old_c, attacker_compound=attacker_c, defender_compound=defender_c,
+            old_compound=old_compound, attacker_compound=attacker_compound, defender_compound=defender_compound,
             tyre_age_at_pit=self.tyre_age_at_pit.value(), conditions=self.conditions,
             uncertainty=self.uncertainty, gap_seconds=self.gap_seconds.value(),
             window_laps=self.window_laps.value(), n_sims=self.n_sims.value(),
         )
 
         self.undercut_label.setText(
-            f"Undercut succeeds in {result.probability * 100:.1f}% of simulations "
+            f"The undercut works in {result.probability * 100:.1f}% of simulations "
             f"(mean net gain to attacker: {result.mean_net_gain:+.2f}s)."
         )

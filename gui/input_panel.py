@@ -1,21 +1,31 @@
-"""Input panel: FastF1 calibration, race parameters/conditions, and the
-tyre compound table."""
+"""Left-hand panel: FastF1 calibration, race parameters and the tyre compound table."""
 
 from PySide6.QtWidgets import (
-    QWidget, QFormLayout, QVBoxLayout, QHBoxLayout, QSpinBox, QDoubleSpinBox,
-    QComboBox, QCheckBox, QPushButton, QGroupBox, QLabel, QScrollArea,
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QScrollArea,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
 )
 
+from calibration.fit import SessionCalibration
+from gui.fastf1_panel import FastF1Panel
+from gui.widgets import CompoundTable
 from strategy.models import RaceConditions, Weather
 from strategy.uncertainty import RaceUncertainty
-from calibration.fit import SessionCalibration
-from gui.widgets import CompoundTable
-from gui.fastf1_panel import FastF1Panel
 
 
 class InputPanel(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
+        # Set when a FastF1 session is calibrated. MainWindow passes it to the Monte Carlo tab.
         self.fetched_uncertainty: RaceUncertainty | None = None
 
         outer = QVBoxLayout(self)
@@ -43,6 +53,7 @@ class InputPanel(QWidget):
         self.base_lap_time.setRange(30.0, 180.0)
         self.base_lap_time.setDecimals(3)
         self.base_lap_time.setValue(90.0)
+        self.base_lap_time.setToolTip("Lap time on a fresh tyre. Each compound's pace delta is added to it.")
         form.addRow("Average Lap Time (s):", self.base_lap_time)
 
         self.pit_stop_loss = QDoubleSpinBox()
@@ -58,6 +69,7 @@ class InputPanel(QWidget):
         self.track_temp.setRange(0.5, 2.0)
         self.track_temp.setSingleStep(0.05)
         self.track_temp.setValue(1.0)
+        self.track_temp.setToolTip("Scales every compound's wear rate. 1.0 leaves it unchanged.")
         form.addRow("Track Temp Multiplier:", self.track_temp)
 
         self.max_stops = QSpinBox()
@@ -78,7 +90,8 @@ class InputPanel(QWidget):
 
         button_row = QHBoxLayout()
         add_button = QPushButton("Add Compound")
-        add_button.clicked.connect(self.compound_table.add_row)
+        # The lambda drops the `checked` argument that `clicked` sends.
+        add_button.clicked.connect(lambda: self.compound_table.add_row())
         remove_button = QPushButton("Remove Selected")
         remove_button.clicked.connect(self.compound_table.remove_selected_row)
         button_row.addWidget(add_button)
@@ -98,9 +111,7 @@ class InputPanel(QWidget):
         layout.addStretch()
 
     def apply_calibration(self, calibration: SessionCalibration):
-        """Populates race parameters and the compound table from a fetched
-        FastF1 session, and stashes the fitted uncertainty for MainWindow
-        to hand to the Monte Carlo panel."""
+        """Fill the race fields and compound table from a fetched FastF1 session."""
         self.race_distance.setValue(calibration.total_laps)
         self.base_lap_time.setValue(calibration.base_lap_time)
         self.pit_stop_loss.setValue(calibration.pit_stop_loss_mean)

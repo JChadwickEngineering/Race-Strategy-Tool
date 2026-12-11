@@ -1,4 +1,4 @@
-from strategy.models import TyreCompound, RaceConditions, Weather
+from strategy.models import RaceConditions, TyreCompound, Weather
 from strategy.optimizer import optimize_strategy
 
 SOFT = TyreCompound("Soft", pace_delta=-0.6, wear_rate=0.09, tyre_life=18, cliff_factor=0.20)
@@ -44,3 +44,14 @@ def test_respects_max_stops():
 
     for result in results:
         assert result.stops <= 1
+
+
+def test_returns_nothing_when_no_strategy_covers_the_distance():
+    # With no stops, one stint must cover all 58 laps. Soft can run at most
+    # 18 + 15 = 33 laps, so there is no valid strategy.
+    conditions = RaceConditions(
+        race_distance=58, base_lap_time=90.0, pit_stop_loss=22.0,
+        max_stops=0, enforce_compound_rule=False,
+    )
+
+    assert optimize_strategy(conditions, [SOFT], top_n=5) == []

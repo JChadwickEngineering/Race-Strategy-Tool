@@ -1,83 +1,85 @@
-"""Monte Carlo evaluation of the strategy engine.
+"""Monte Carlo evaluation of a fixed strategy.
 
-Where optimizer.py finds the single best strategy under the deterministic
-degradation model, this module takes a fixed strategy (a stint plan) and
-asks: given real-world variability in tyre wear, driver pace and pit stop
-execution, what does the *distribution* of race outcomes look like?
+optimizer.py finds the fastest strategy under the deterministic model. This
+module takes a strategy that is already chosen and asks how it behaves when
+tyre wear, lap-to-lap pace and pit stop time are random.
 
-Three things are provided:
+The approach follows the general idea in Heilmeier et al. (2020), "Application
+of Monte Carlo Methods to Consider Probabilistic Effects in a Race Simulation
+for Circuit Motorsport", Applied Sciences 10(12), 4229
+(https://www.mdpi.com/2076-3417/10/12/4229): replace fixed parameters with
+distributions and run the race many times. This is a much smaller model than
+the paper's. It simulates cars in isolation, with no safety cars, retirements
+or overtaking.
 
-- simulate_strategy      distribution of total race time for one strategy
-- compare_strategies     win probability of strategy A vs. strategy B
-- undercut_probability   probability an early pit stop (the "undercut")
-                          jumps a car ahead of a rival who stays out
+Functions:
 
-All three are vectorised across simulations with numpy: each lap is
-computed for every simulation at once, rather than looping run-by-run.
+- simulate_strategy     distribution of total race time for one strategy
+- compare_strategies    how often strategy A beats strategy B
+- undercut_probability  how often an early stop puts a car ahead of a rival
+
+Each lap is computed for all simulations at once with numpy, so the Python
+loops run over laps, not over simulations.
 """
 
 from dataclasses import dataclass
 
 import numpy as np
 
-from .models import RaceConditions, StrategyResult, TyreCompound, Weather
-from .degradation import WEATHER_WEAR_MULTIPLIER, UNSUITABLE_COMPOUND_PENALTY
-from .uncertainty import RaceUncertainty, CompoundUncertainty
+from .degradation import mismatch_penalty, wear_multiplier
+from .models import RaceConditions, StrategyResult, TyreCompound
+from .uncertainty import CompoundUncertainty, RaceUncertainty
+
+MIN_LAP_TIME = 1.0  # s, stops a large negative noise draw giving a zero or negative lap
 
 
-def _wear_multiplier(conditions: RaceConditions) -> float:
-    return WEATHER_WEAR_MULTIPLIER[conditions.weather] * conditions.track_temp_multiplier
+def _pit_losses(conditions: RaceConditions, uncertainty: RaceUncertainty,
+                n_sims: int, rng: np.random.Generator) -> np.ndarray:
+    """Time lost (s) to one pit stop in each simulation."""
+    losses = rng.normal(conditions.pit_stop_loss, uncertainty.pit_stop_std, size=n_sims)
+    return np.clip(losses, 0.0, None)
 
 
-def _lap_times(compound: TyreCompound, ages: np.ndarray, comp_unc: CompoundUncertainty,
-               conditions: RaceConditions, uncertainty: RaceUncertainty,
-               n_sims: int, rng: np.random.Generator) -> np.ndarray:
-    """Simulated lap times for `compound` at each age in `ages`.
+def _lap_times(compound: TyreCompound, ages: np.ndarray, conditions: RaceConditions,
+               uncertainty: RaceUncertainty, n_sims: int, rng: np.random.Generator) -> np.ndarray:
+    """Simulated lap times (s) for `compound` at each age in `ages`.
 
-    Returns an (n_sims, len(ages)) array. The wear rate and cliff onset are
-    each drawn once per simulation (they describe one physical tyre), while
-    lap_time_noise is drawn fresh for every lap.
+    Returns an array of shape (n_sims, len(ages)). Wear rate and cliff onset
+    are drawn once per simulation because they describe one physical tyre.
+    Lap-to-lap noise is drawn again for every lap.
     """
-    wear_multiplier = _wear_multiplier(conditions)
-    wet_conditions = conditions.weather in (Weather.DAMP, Weather.WET)
+    comp_unc = uncertainty.compounds.get(compound.name, CompoundUncertainty())
+    multiplier = wear_multiplier(conditions)
+    penalty = mismatch_penalty(compound, conditions)
 
     cliff_onset = rng.normal(compound.tyre_life, comp_unc.cliff_onset_std, size=n_sims)
     wear_rate = np.clip(rng.normal(compound.wear_rate, comp_unc.wear_rate_std, size=n_sims), 0.0, None)
 
     times = np.empty((n_sims, len(ages)))
     for i, age in enumerate(ages):
-        delta = compound.pace_delta + wear_rate * wear_multiplier * age
-
         overage = age - cliff_onset
-        delta = delta + np.where(overage > 0, compound.cliff_factor * overage ** 2, 0.0)
-
-        if wet_conditions and not compound.wet_suitable:
-            delta = delta + UNSUITABLE_COMPOUND_PENALTY
-        elif not wet_conditions and compound.wet_suitable:
-            delta = delta + UNSUITABLE_COMPOUND_PENALTY
-
+        cliff_penalty = np.where(overage > 0, compound.cliff_factor * overage ** 2, 0.0)
         noise = rng.normal(0.0, uncertainty.lap_time_noise_std, size=n_sims)
-        times[:, i] = np.clip(conditions.base_lap_time + delta + noise, 1.0, None)
+        lap_time = (conditions.base_lap_time + compound.pace_delta + wear_rate * multiplier * age
+                    + cliff_penalty + penalty + noise)
+        times[:, i] = np.clip(lap_time, MIN_LAP_TIME, None)
 
     return times
 
 
 def simulate_strategy(strategy: StrategyResult, conditions: RaceConditions,
-                       uncertainty: RaceUncertainty, n_sims: int = 5000,
-                       seed: int | None = None) -> np.ndarray:
-    """Run `n_sims` Monte Carlo simulations of `strategy` and return an
-    array of total race times (s), one per simulation."""
+                      uncertainty: RaceUncertainty, n_sims: int = 5000,
+                      seed: int | None = None) -> np.ndarray:
+    """Simulate `strategy` `n_sims` times and return the total race time (s) of each run."""
     rng = np.random.default_rng(seed)
     total_time = np.zeros(n_sims)
+    last_stint = len(strategy.stints) - 1
 
-    for stint_index, stint in enumerate(strategy.stints):
-        comp_unc = uncertainty.compounds.get(stint.compound.name, CompoundUncertainty())
+    for i, stint in enumerate(strategy.stints):
         ages = np.arange(stint.length)
-        total_time += _lap_times(stint.compound, ages, comp_unc, conditions, uncertainty, n_sims, rng).sum(axis=1)
-
-        if stint_index < len(strategy.stints) - 1:
-            pit_loss = rng.normal(conditions.pit_stop_loss, uncertainty.pit_stop_std, size=n_sims)
-            total_time += np.clip(pit_loss, 0.0, None)
+        total_time += _lap_times(stint.compound, ages, conditions, uncertainty, n_sims, rng).sum(axis=1)
+        if i < last_stint:
+            total_time += _pit_losses(conditions, uncertainty, n_sims, rng)
 
     return total_time
 
@@ -86,7 +88,7 @@ def simulate_strategy(strategy: StrategyResult, conditions: RaceConditions,
 class StrategyComparison:
     times_a: np.ndarray
     times_b: np.ndarray
-    win_probability_a: float
+    win_probability_a: float  # fraction of simulations where A finishes ahead of B
     mean_a: float
     mean_b: float
     median_a: float
@@ -94,10 +96,13 @@ class StrategyComparison:
 
 
 def compare_strategies(strategy_a: StrategyResult, strategy_b: StrategyResult,
-                        conditions: RaceConditions, uncertainty: RaceUncertainty,
-                        n_sims: int = 5000, seed: int | None = None) -> StrategyComparison:
-    """Run both strategies through independent Monte Carlo draws and report
-    how often A beats B on total race time (win_probability_a)."""
+                       conditions: RaceConditions, uncertainty: RaceUncertainty,
+                       n_sims: int = 5000, seed: int | None = None) -> StrategyComparison:
+    """Simulate both strategies with independent random draws and compare them.
+
+    Run i of A is compared with run i of B, so `win_probability_a` is the
+    fraction of runs where A has the lower total time.
+    """
     seed_b = None if seed is None else seed + 1
     times_a = simulate_strategy(strategy_a, conditions, uncertainty, n_sims, seed)
     times_b = simulate_strategy(strategy_b, conditions, uncertainty, n_sims, seed_b)
@@ -113,58 +118,47 @@ def compare_strategies(strategy_a: StrategyResult, strategy_b: StrategyResult,
 @dataclass
 class UndercutResult:
     probability: float
-    mean_net_gain: float   # mean time (s) gained by the attacker over the window
+    mean_net_gain: float  # mean time (s) the attacker gains over the window
     attacker_total: np.ndarray
     defender_total: np.ndarray
 
 
 def undercut_probability(old_compound: TyreCompound, attacker_compound: TyreCompound,
-                          defender_compound: TyreCompound, tyre_age_at_pit: int,
-                          conditions: RaceConditions, uncertainty: RaceUncertainty,
-                          gap_seconds: float = 0.0, window_laps: int = 3,
-                          n_sims: int = 5000, seed: int | None = None) -> UndercutResult:
-    """Probability that an undercut succeeds.
+                         defender_compound: TyreCompound, tyre_age_at_pit: int,
+                         conditions: RaceConditions, uncertainty: RaceUncertainty,
+                         gap_seconds: float = 0.0, window_laps: int = 3,
+                         n_sims: int = 5000, seed: int | None = None) -> UndercutResult:
+    """Probability that an undercut works.
 
-    The attacker pits now, fitting `attacker_compound` and pushing on fresh
-    tyres for `window_laps` laps. The defender stays out one more lap on
-    `old_compound` at `tyre_age_at_pit`, then pits into `defender_compound`
-    and runs the remaining `window_laps - 1` laps.
+    Over a window of `window_laps` laps:
 
-    `gap_seconds` is the attacker's deficit to the defender on track before
-    the attacker's stop (0 = running right behind). The undercut succeeds
-    in a given simulation if the time the defender loses over the window
-    exceeds that gap, i.e. the attacker emerges ahead.
+    - the attacker pits first and runs every lap on fresh `attacker_compound`
+    - the defender stays out for one more lap on `old_compound`, then pits
+      and runs the other `window_laps - 1` laps on fresh `defender_compound`
+
+    `tyre_age_at_pit` is the age of the defender's old tyre on that extra lap.
+    `gap_seconds` is how far behind the defender the attacker is before the
+    stops (0 means right behind). The undercut works in a simulation if the
+    defender loses more time over the window than that gap.
     """
     rng = np.random.default_rng(seed)
 
-    attacker_unc = uncertainty.compounds.get(attacker_compound.name, CompoundUncertainty())
-    defender_out_unc = uncertainty.compounds.get(defender_compound.name, CompoundUncertainty())
-    defender_old_unc = uncertainty.compounds.get(old_compound.name, CompoundUncertainty())
+    pit_loss_attacker = _pit_losses(conditions, uncertainty, n_sims, rng)
+    pit_loss_defender = _pit_losses(conditions, uncertainty, n_sims, rng)
 
-    pit_loss_attacker = np.clip(rng.normal(conditions.pit_stop_loss, uncertainty.pit_stop_std, size=n_sims), 0.0, None)
-    pit_loss_defender = np.clip(rng.normal(conditions.pit_stop_loss, uncertainty.pit_stop_std, size=n_sims), 0.0, None)
+    attacker_laps = _lap_times(
+        attacker_compound, np.arange(window_laps), conditions, uncertainty, n_sims, rng)
+    defender_extra_lap = _lap_times(
+        old_compound, np.array([tyre_age_at_pit]), conditions, uncertainty, n_sims, rng)[:, 0]
+    defender_fresh_laps = _lap_times(
+        defender_compound, np.arange(window_laps - 1), conditions, uncertainty, n_sims, rng)
 
-    attacker_total = pit_loss_attacker + _lap_times(
-        attacker_compound, np.arange(window_laps), attacker_unc, conditions, uncertainty, n_sims, rng,
-    ).sum(axis=1)
-
-    defender_stay_out = _lap_times(
-        old_compound, np.array([tyre_age_at_pit]), defender_old_unc, conditions, uncertainty, n_sims, rng,
-    )[:, 0]
-
-    if window_laps > 1:
-        defender_fresh = _lap_times(
-            defender_compound, np.arange(window_laps - 1), defender_out_unc, conditions, uncertainty, n_sims, rng,
-        ).sum(axis=1)
-    else:
-        defender_fresh = 0.0
-
-    defender_total = defender_stay_out + pit_loss_defender + defender_fresh
+    attacker_total = pit_loss_attacker + attacker_laps.sum(axis=1)
+    defender_total = defender_extra_lap + pit_loss_defender + defender_fresh_laps.sum(axis=1)
 
     net_gain = defender_total - attacker_total
-    probability = float(np.mean(net_gain > gap_seconds))
-
     return UndercutResult(
-        probability=probability, mean_net_gain=float(np.mean(net_gain)),
+        probability=float(np.mean(net_gain > gap_seconds)),
+        mean_net_gain=float(np.mean(net_gain)),
         attacker_total=attacker_total, defender_total=defender_total,
     )

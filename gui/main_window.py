@@ -1,13 +1,20 @@
-"""Main application window: wires the input panel to the strategy optimizer
-and displays results as a ranked table plus lap-time charts."""
+"""Main window: runs the optimiser on the input panel's values and shows the
+results as a ranked table, two charts and the Monte Carlo tab."""
 
-from PySide6.QtWidgets import QMainWindow, QWidget, QHBoxLayout, QTabWidget, QMessageBox
+from PySide6.QtWidgets import QHBoxLayout, QMainWindow, QMessageBox, QTabWidget, QWidget
 
-from strategy.optimizer import optimize_strategy
-from strategy.degradation import effective_lap_time
 from gui.input_panel import InputPanel
-from gui.widgets import ResultsTable, MplCanvas
 from gui.monte_carlo_panel import MonteCarloPanel
+from gui.widgets import MplCanvas, ResultsTable
+from strategy.degradation import effective_lap_time
+from strategy.optimizer import optimize_strategy
+
+TOP_N_STRATEGIES = 8
+COMPARISON_BARS = 5
+
+
+def _stops_label(strategy) -> str:
+    return f"{strategy.stops} stop{'s' if strategy.stops != 1 else ''}"
 
 
 class MainWindow(QMainWindow):
@@ -25,18 +32,17 @@ class MainWindow(QMainWindow):
         self.input_panel.calculate_button.clicked.connect(self.run_optimizer)
         layout.addWidget(self.input_panel)
 
-        self.tabs = QTabWidget()
         self.results_table = ResultsTable()
         self.lap_chart = MplCanvas()
         self.comparison_chart = MplCanvas()
         self.mc_panel = MonteCarloPanel()
+
+        self.tabs = QTabWidget()
         self.tabs.addTab(self.results_table, "Ranked Strategies")
         self.tabs.addTab(self.lap_chart, "Optimal Strategy Lap Times")
         self.tabs.addTab(self.comparison_chart, "Strategy Comparison")
         self.tabs.addTab(self.mc_panel, "Monte Carlo")
         layout.addWidget(self.tabs)
-
-        self.current_strategies = []
 
     def run_optimizer(self):
         conditions = self.input_panel.get_conditions()
@@ -50,21 +56,20 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Invalid input", "Add at least one tyre compound.")
             return
 
-        strategies = optimize_strategy(conditions, compounds, top_n=8)
+        strategies = optimize_strategy(conditions, compounds, top_n=TOP_N_STRATEGIES)
 
         if not strategies:
             self.input_panel.status_label.setText(
-                "No valid strategy found — check compound tyre life vs. race "
-                "distance, or increase the max stop count."
+                "No valid strategy found. Check tyre life against race distance, "
+                "or raise the maximum number of stops."
             )
             self.results_table.populate([])
             return
 
-        self.input_panel.status_label.setText(f"{len(strategies)} strategies evaluated.")
-        self.current_strategies = strategies
+        self.input_panel.status_label.setText(f"{len(strategies)} strategies found.")
         self.results_table.populate(strategies)
         self._plot_optimal_lap_times(strategies[0], conditions)
-        self._plot_comparison(strategies, conditions)
+        self._plot_comparison(strategies)
         self.mc_panel.set_context(strategies, conditions, compounds, self.input_panel.fetched_uncertainty)
         self.tabs.setCurrentIndex(0)
 
@@ -72,16 +77,14 @@ class MainWindow(QMainWindow):
         ax = self.lap_chart.axes
         ax.clear()
 
-        lap_numbers, lap_times = [], []
-        lap = 0
-        for stint in strategy.stints:
-            for age in range(stint.length):
-                lap += 1
-                lap_numbers.append(lap)
-                lap_times.append(effective_lap_time(conditions.base_lap_time, stint.compound, age, conditions))
+        lap_times = [
+            effective_lap_time(stint.compound, age, conditions)
+            for stint in strategy.stints
+            for age in range(stint.length)
+        ]
+        ax.plot(range(1, len(lap_times) + 1), lap_times, marker="o", markersize=3, linewidth=1)
 
-        ax.plot(lap_numbers, lap_times, marker="o", markersize=3, linewidth=1)
-
+        # Dashed line between the last lap of one stint and the first of the next.
         lap = 0
         for stint in strategy.stints[:-1]:
             lap += stint.length
@@ -89,24 +92,21 @@ class MainWindow(QMainWindow):
 
         ax.set_xlabel("Lap")
         ax.set_ylabel("Lap Time (s)")
-        stops_label = f"{strategy.stops} stop{'s' if strategy.stops != 1 else ''}"
-        ax.set_title(f"Optimal Strategy: {strategy.compound_sequence} ({stops_label})")
+        ax.set_title(f"Optimal Strategy: {strategy.compound_sequence} ({_stops_label(strategy)})")
         ax.grid(True, alpha=0.3)
         self.lap_chart.fig.tight_layout()
         self.lap_chart.draw()
 
-    def _plot_comparison(self, strategies, conditions):
+    def _plot_comparison(self, strategies):
         ax = self.comparison_chart.axes
         ax.clear()
 
-        top = strategies[:5]
-        labels = [f"{s.compound_sequence}\n({s.stops} stop{'s' if s.stops != 1 else ''})" for s in top]
-        best_time = top[0].total_time
-        deltas = [s.total_time - best_time for s in top]
+        top = strategies[:COMPARISON_BARS]
+        labels = [f"{s.compound_sequence}\n({_stops_label(s)})" for s in top]
+        deltas = [s.total_time - top[0].total_time for s in top]
 
         bars = ax.bar(range(len(top)), deltas, color="#1f77b4")
-        if deltas:
-            bars[0].set_color("#2ca02c")
+        bars[0].set_color("#2ca02c")
 
         ax.set_xticks(range(len(top)))
         ax.set_xticklabels(labels, fontsize=8)

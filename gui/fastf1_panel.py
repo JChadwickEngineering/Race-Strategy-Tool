@@ -1,23 +1,20 @@
-"""Optional panel: fetch a real FastF1 session and use it to calibrate the
-race parameters, tyre compound table, and Monte Carlo uncertainty — instead
-of the hand-typed illustrative defaults.
+"""Optional panel: fetch a real FastF1 session and use it to fill in the race
+parameters, the tyre compound table and the Monte Carlo uncertainty.
 
-The fetch is network I/O (slow, sometimes tens of seconds, on the first
-hit for a given session; fast from cache after that) so it runs on a
-QThread rather than blocking the GUI.
+The first fetch of a session needs the network and can take tens of seconds.
+Later fetches read FastF1's local cache. The fetch runs on a QThread so the
+window stays responsive.
 """
 
 from PySide6.QtCore import QThread, Signal
-from PySide6.QtWidgets import (
-    QGroupBox, QFormLayout, QSpinBox, QLineEdit, QComboBox, QPushButton, QLabel,
-)
+from PySide6.QtWidgets import QComboBox, QFormLayout, QGroupBox, QLabel, QLineEdit, QPushButton, QSpinBox
 
-from calibration.fastf1_loader import load_session_laps, clean_laps
-from calibration.fit import calibrate_from_session, SessionCalibration
+from calibration.fastf1_loader import clean_laps, load_session_laps
+from calibration.fit import SessionCalibration, calibrate_from_session
 
 
 class _CalibrationWorker(QThread):
-    succeeded = Signal(object)  # SessionCalibration
+    succeeded = Signal(object)  # carries a SessionCalibration
     failed = Signal(str)
 
     def __init__(self, year: int, event: str, session_type: str, parent=None):
@@ -31,14 +28,14 @@ class _CalibrationWorker(QThread):
             laps, _session = load_session_laps(self.year, self.event, self.session_type)
             clean = clean_laps(laps)
             calibration = calibrate_from_session(laps, clean)
-        except Exception as exc:  # network errors, unknown event names, thin data, etc.
+        except Exception as exc:  # noqa: BLE001 - network errors, unknown events and thin data all go to the status label
             self.failed.emit(str(exc))
             return
         self.succeeded.emit(calibration)
 
 
 class FastF1Panel(QGroupBox):
-    calibrated = Signal(object)  # re-emits SessionCalibration after a successful fetch
+    calibrated = Signal(object)  # carries the SessionCalibration after a successful fetch
 
     def __init__(self, parent=None):
         super().__init__("Calibrate From Real FastF1 Data (optional)", parent)
@@ -58,7 +55,7 @@ class FastF1Panel(QGroupBox):
         self.session_type.addItems(["R", "S", "Q", "FP1", "FP2", "FP3"])
         form.addRow("Session:", self.session_type)
 
-        self.fetch_button = QPushButton("Fetch && Calibrate")
+        self.fetch_button = QPushButton("Fetch && Calibrate")  # && shows as a single &
         self.fetch_button.clicked.connect(self.start_fetch)
         form.addRow(self.fetch_button)
 
@@ -79,7 +76,7 @@ class FastF1Panel(QGroupBox):
             return
 
         self.fetch_button.setEnabled(False)
-        self.status_label.setText("Fetching session data — first fetch of a session needs network access...")
+        self.status_label.setText("Fetching session data. The first fetch of a session needs network access...")
 
         self._worker = _CalibrationWorker(self.year.value(), event, self.session_type.currentText())
         self._worker.succeeded.connect(self._on_success)
@@ -88,8 +85,8 @@ class FastF1Panel(QGroupBox):
 
     def _on_success(self, calibration: SessionCalibration):
         self.fetch_button.setEnabled(True)
-        low_conf = [fit.compound.name for fit in calibration.compounds.values() if fit.low_confidence]
-        note = f" Low confidence: {', '.join(low_conf)}." if low_conf else ""
+        low_confidence = [fit.compound.name for fit in calibration.compounds.values() if fit.low_confidence]
+        note = f" Low confidence: {', '.join(low_confidence)}." if low_confidence else ""
         self.status_label.setText(
             f"Calibrated from {calibration.total_laps} laps, "
             f"{len(calibration.compounds)} compound(s), {calibration.n_pit_stops} pit stops.{note}"

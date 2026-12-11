@@ -3,6 +3,7 @@ __pycache__/
 .venv/
 venv/
 .pytest_cache/
+.ruff_cache/
 .fastf1_cache/
 
 # Personal CV material, not part of the project

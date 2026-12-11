@@ -1,41 +1,42 @@
-"""Strategy optimizer.
+"""Tyre strategy optimiser.
 
-Finds the minimum-time way to cover `RaceConditions.race_distance` laps by
-choosing, for each stint, a tyre compound and a stint length.
+Finds the lowest total race time for `RaceConditions.race_distance` laps by
+choosing a compound and a length for each stint. It is a dynamic program over:
 
-This is a dynamic program over three axes:
     dp[lap][compound_mask][stops] = minimum cumulative race time
 
-- `lap`            laps completed so far
-- `compound_mask`  bitmask of which compounds have been used at least once
-                    (tracked so the mandatory two-compound rule can be
-                    enforced on dry races)
-- `stops`          number of pit stops made so far (capped at max_stops)
+- lap            laps completed so far
+- compound_mask  bitmask of the compounds used at least once, needed for the
+                 two-compound rule on dry races
+- stops          pit stops made so far, capped at `max_stops`
 
-Transitions try every (compound, stint length) combination from the current
-state. State space and transitions are both small (a handful of compounds,
-a handful of stops), so this runs in well under a second for realistic race
-distances.
+Each transition adds one stint: every compound, every length. With a handful
+of compounds and stops this runs in well under a second for race distances up
+to about 100 laps.
 """
 
-from .models import RaceConditions, TyreCompound, Stint, StrategyResult, Weather
 from .degradation import effective_lap_time
+from .models import RaceConditions, Stint, StrategyResult, TyreCompound, Weather
 
 INF = float("inf")
 
-
-def _max_stint_length(compound: TyreCompound, remaining_laps: int) -> int:
-    # Cap search depth a bit beyond the cliff point — stints run drastically
-    # past tyre_life are never optimal, so this bounds the search without
-    # affecting the result.
-    return min(remaining_laps, compound.tyre_life + 15)
+# A stint can run at most this many laps past `tyre_life`. Beyond that the
+# quadratic cliff penalty costs more than a pit stop for any realistic
+# cliff_factor. It is a hard limit, so a cliff_factor near 0 would exclude
+# stints the model could otherwise price.
+MAX_LAPS_PAST_CLIFF = 15
 
 
 def optimize_strategy(conditions: RaceConditions, compounds: list[TyreCompound],
-                       top_n: int = 5) -> list[StrategyResult]:
+                      top_n: int = 5) -> list[StrategyResult]:
+    """Return up to `top_n` distinct strategies, fastest first.
+
+    Returns an empty list if no strategy covers the race distance within
+    `conditions.max_stops` (and, on a dry race with the compound rule on,
+    uses at least two compounds).
+    """
     n_laps = conditions.race_distance
-    n_compounds = len(compounds)
-    n_masks = 1 << n_compounds
+    n_masks = 1 << len(compounds)
     max_stops = conditions.max_stops
 
     dp = [[[INF] * (max_stops + 1) for _ in range(n_masks)] for _ in range(n_laps + 1)]
@@ -49,41 +50,36 @@ def optimize_strategy(conditions: RaceConditions, compounds: list[TyreCompound],
                 if current_time == INF:
                     continue
 
+                # The first stint starts the race, so it is not a pit stop.
+                new_stops = stops if lap == 0 else stops + 1
+                if new_stops > max_stops:
+                    continue
+                pit_loss = conditions.pit_stop_loss if lap > 0 else 0.0
+
                 for ci, compound in enumerate(compounds):
-                    new_stops = stops if lap == 0 else stops + 1
-                    if new_stops > max_stops:
-                        continue
-
                     new_mask = mask | (1 << ci)
-                    max_len = _max_stint_length(compound, n_laps - lap)
-                    pit_loss = conditions.pit_stop_loss if lap > 0 else 0.0
+                    max_len = min(n_laps - lap, compound.tyre_life + MAX_LAPS_PAST_CLIFF)
 
-                    running = 0.0
+                    stint_so_far = 0.0
                     for length in range(1, max_len + 1):
-                        running += effective_lap_time(conditions.base_lap_time, compound, length - 1, conditions)
+                        stint_so_far += effective_lap_time(compound, length - 1, conditions)
                         next_lap = lap + length
-                        if next_lap > n_laps:
-                            break
-
-                        candidate = current_time + running + pit_loss
+                        candidate = current_time + stint_so_far + pit_loss
                         if candidate < dp[next_lap][new_mask][new_stops]:
                             dp[next_lap][new_mask][new_stops] = candidate
                             parent[next_lap][new_mask][new_stops] = (lap, mask, stops, ci, length)
 
-    # Collect every valid way of finishing the race, filter by the mandatory
-    # compound rule, then rank by total time.
+    # Every way of finishing the race, minus those that break the compound rule.
+    rule_applies = conditions.enforce_compound_rule and conditions.weather == Weather.DRY
     finishers = []
     for mask in range(n_masks):
+        if rule_applies and mask.bit_count() < 2:
+            continue
         for stops in range(max_stops + 1):
             time = dp[n_laps][mask][stops]
-            if time == INF:
-                continue
-            n_used = bin(mask).count("1")
-            if conditions.enforce_compound_rule and conditions.weather == Weather.DRY and n_used < 2:
-                continue
-            finishers.append((time, mask, stops))
-
-    finishers.sort(key=lambda x: x[0])
+            if time != INF:
+                finishers.append((time, mask, stops))
+    finishers.sort(key=lambda finisher: finisher[0])
 
     strategies = []
     seen = set()
@@ -101,6 +97,7 @@ def optimize_strategy(conditions: RaceConditions, compounds: list[TyreCompound],
 
 
 def _backtrack(parent, lap: int, mask: int, stops: int, compounds: list[TyreCompound]) -> list[Stint]:
+    """Rebuild the stint list by following parent pointers back from the finish."""
     stints = []
     while lap > 0:
         prev_lap, prev_mask, prev_stops, ci, length = parent[lap][mask][stops]

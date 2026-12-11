@@ -1,1 +1,1 @@
-"""Core strategy engine: tyre/degradation models and the DP-based optimizer."""
+"""Strategy engine: tyre and degradation models, the optimiser and the Monte Carlo layer."""
