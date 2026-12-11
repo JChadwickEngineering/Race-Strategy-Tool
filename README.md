@@ -1,5 +1,7 @@
 # Race Strategy Tool
 
+[![CI](https://github.com/JChadwickEngineering/Race-Strategy-Tool/actions/workflows/ci.yml/badge.svg)](https://github.com/JChadwickEngineering/Race-Strategy-Tool/actions/workflows/ci.yml)
+
 A tyre strategy tool for single-seater racing. A PySide6 GUI sits on a Python
 strategy engine that finds the fastest combination of tyre compounds, stint
 lengths and pit stops, either for a whole race or for the laps still to run in

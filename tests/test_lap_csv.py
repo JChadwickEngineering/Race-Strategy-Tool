@@ -33,5 +33,5 @@ def test_round_trip_keeps_times_missing_values_and_string_columns(tmp_path):
 def test_fixture_loads_with_the_columns_the_calibration_reads(laps):
     assert len(laps) == 268
     assert set(laps["Driver"]) == {"VER", "PER", "ALO", "HAM", "LEC"}
-    assert laps["LapTime"].dtype == "timedelta64[ns]"
+    assert laps["LapTime"].dtype.kind == "m"  # a timedelta, whatever resolution this pandas version picks
     assert laps["TrackStatus"].map(type).eq(str).all()
