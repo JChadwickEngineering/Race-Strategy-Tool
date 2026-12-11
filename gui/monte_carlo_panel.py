@@ -2,7 +2,7 @@
 probability against the runner-up, and an undercut calculator.
 
 Run the optimiser first. This tab starts from its ranked strategies and
-re-runs them with random tyre wear, lap-to-lap pace and pit stop time.
+re-runs them with random tyre wear, lap-to-lap pace, pit stop time and safety cars.
 """
 
 import numpy as np
@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 
 from gui.widgets import MplCanvas
 from strategy.monte_carlo import compare_strategies, simulate_strategy, undercut_probability
+from strategy.neutralisation import SafetyCarModel
 from strategy.uncertainty import RaceUncertainty
 
 # Used until a FastF1 session is calibrated. Only the two race-wide noise terms
@@ -46,10 +47,46 @@ class MonteCarloPanel(QWidget):
         scroll.setWidget(content)
         layout = QVBoxLayout(content)
 
+        layout.addWidget(self._build_safety_car_group())
         layout.addWidget(self._build_risk_profile_group())
         layout.addWidget(self._build_comparison_group())
         layout.addWidget(self._build_undercut_group())
         layout.addStretch()
+
+    def _build_safety_car_group(self) -> QGroupBox:
+        self.safety_car_group = QGroupBox("Safety Cars and VSC (assumed rates)")
+        self.safety_car_group.setCheckable(True)
+        self.safety_car_group.setChecked(True)
+        self.safety_car_group.setToolTip(
+            "Random neutralised laps. A stop under one costs less, so stop timing carries luck. "
+            "The defaults are rough values for a modern F1 race, not fitted to any track."
+        )
+        form = QFormLayout(self.safety_car_group)
+
+        defaults = SafetyCarModel.default().events
+        self.sc_probability = QDoubleSpinBox()
+        self.sc_probability.setDecimals(3)
+        self.sc_probability.setRange(0.0, 0.2)
+        self.sc_probability.setSingleStep(0.001)
+        self.sc_probability.setValue(defaults[0].probability_per_lap)
+        form.addRow("Safety car chance per lap:", self.sc_probability)
+
+        self.vsc_probability = QDoubleSpinBox()
+        self.vsc_probability.setDecimals(3)
+        self.vsc_probability.setRange(0.0, 0.2)
+        self.vsc_probability.setSingleStep(0.001)
+        self.vsc_probability.setValue(defaults[1].probability_per_lap)
+        form.addRow("VSC chance per lap:", self.vsc_probability)
+        return self.safety_car_group
+
+    def _safety_car_model(self) -> SafetyCarModel | None:
+        """The model set by the controls, or None if safety cars are switched off."""
+        if not self.safety_car_group.isChecked():
+            return None
+        model = SafetyCarModel.default()
+        model.events[0].probability_per_lap = self.sc_probability.value()
+        model.events[1].probability_per_lap = self.vsc_probability.value()
+        return model
 
     def _build_risk_profile_group(self) -> QGroupBox:
         group = QGroupBox("Risk Profile: Optimal Strategy")
@@ -157,7 +194,8 @@ class MonteCarloPanel(QWidget):
             return
 
         strategy = self.strategies[0]
-        times = simulate_strategy(strategy, self.conditions, self.uncertainty, n_sims=self.n_sims.value())
+        times = simulate_strategy(strategy, self.conditions, self.uncertainty, n_sims=self.n_sims.value(),
+                                  safety_car=self._safety_car_model())
 
         ax = self.risk_chart.axes
         ax.clear()
@@ -171,9 +209,13 @@ class MonteCarloPanel(QWidget):
         self.risk_chart.draw()
 
         p10, p50, p90 = (float(v) for v in np.percentile(times, [10, 50, 90]))
+        note = ""
+        if self._safety_car_model() is not None:
+            note = (" Safety cars add the same slow laps to every car, so use the comparison below, "
+                    "not this spread, to choose between strategies.")
         self.risk_label.setText(
             f"Mean: {np.mean(times):.2f}s | Std: {np.std(times):.2f}s | P10: {p10:.2f}s | "
-            f"P50: {p50:.2f}s | P90: {p90:.2f}s (deterministic estimate: {strategy.total_time:.2f}s)"
+            f"P50: {p50:.2f}s | P90: {p90:.2f}s (deterministic estimate: {strategy.total_time:.2f}s).{note}"
         )
 
     def run_comparison(self):
@@ -183,7 +225,7 @@ class MonteCarloPanel(QWidget):
 
         strategy_a, strategy_b = self.strategies[0], self.strategies[1]
         comparison = compare_strategies(strategy_a, strategy_b, self.conditions, self.uncertainty,
-                                        n_sims=self.n_sims.value())
+                                        n_sims=self.n_sims.value(), safety_car=self._safety_car_model())
 
         ax = self.compare_chart.axes
         ax.clear()

@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPushButton,
     QScrollArea,
     QSpinBox,
@@ -18,7 +19,7 @@ from PySide6.QtWidgets import (
 from calibration.fit import SessionCalibration
 from gui.fastf1_panel import FastF1Panel
 from gui.widgets import CompoundTable
-from strategy.models import RaceConditions, Weather
+from strategy.models import RaceConditions, RaceState, TyreCompound, Weather
 from strategy.uncertainty import RaceUncertainty
 
 
@@ -82,6 +83,7 @@ class InputPanel(QWidget):
         form.addRow(self.enforce_rule)
 
         layout.addWidget(race_group)
+        layout.addWidget(self._build_state_group())
 
         compound_group = QGroupBox("Tyre Compounds")
         compound_layout = QVBoxLayout(compound_group)
@@ -109,6 +111,63 @@ class InputPanel(QWidget):
         layout.addWidget(self.status_label)
 
         layout.addStretch()
+
+    def _build_state_group(self) -> QGroupBox:
+        """Optional inputs that turn the plan into one for a race already under way."""
+        self.state_group = QGroupBox("Plan From Current Race State")
+        self.state_group.setCheckable(True)
+        self.state_group.setChecked(False)
+        self.state_group.setToolTip("Plan only the laps still to run, starting on the tyre now on the car.")
+        form = QFormLayout(self.state_group)
+
+        self.laps_completed = QSpinBox()
+        self.laps_completed.setRange(0, 99)
+        self.laps_completed.setValue(20)
+        form.addRow("Laps completed:", self.laps_completed)
+
+        self.current_compound = QLineEdit("Medium")
+        self.current_compound.setToolTip("Name of the compound on the car, as written in the compound table.")
+        form.addRow("Current compound:", self.current_compound)
+
+        self.tyre_age = QSpinBox()
+        self.tyre_age.setRange(0, 99)
+        self.tyre_age.setValue(20)
+        form.addRow("Current tyre age (laps):", self.tyre_age)
+
+        self.stops_made = QSpinBox()
+        self.stops_made.setRange(0, 5)
+        form.addRow("Stops made so far:", self.stops_made)
+
+        self.compounds_used = QLineEdit()
+        self.compounds_used.setPlaceholderText("e.g. Soft, Hard")
+        self.compounds_used.setToolTip("Compounds used earlier in the race, for the two-compound rule.")
+        form.addRow("Earlier compounds:", self.compounds_used)
+        return self.state_group
+
+    def get_race_state(self, compounds: list[TyreCompound]) -> RaceState | None:
+        """The race state entered, or None if the group is not ticked.
+
+        Compound names are matched to the table ignoring case. Raises
+        ValueError for a name that is not in the table.
+        """
+        if not self.state_group.isChecked():
+            return None
+
+        by_lower_name = {c.name.lower(): c.name for c in compounds}
+
+        def resolve(name: str) -> str:
+            if name.lower() not in by_lower_name:
+                raise ValueError(f"'{name}' is not in the compound table")
+            return by_lower_name[name.lower()]
+
+        earlier = tuple(resolve(n.strip()) for n in self.compounds_used.text().split(",") if n.strip())
+        return RaceState(
+            laps_completed=self.laps_completed.value(),
+            current_compound=resolve(self.current_compound.text().strip()),
+            tyre_age=self.tyre_age.value(),
+            stops_made=self.stops_made.value(),
+            compounds_used=earlier,
+        )
 
     def apply_calibration(self, calibration: SessionCalibration):
         """Fill the race fields and compound table from a fetched FastF1 session."""

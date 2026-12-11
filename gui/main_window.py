@@ -56,7 +56,12 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Invalid input", "Add at least one tyre compound.")
             return
 
-        strategies = optimize_strategy(conditions, compounds, top_n=TOP_N_STRATEGIES)
+        try:
+            state = self.input_panel.get_race_state(compounds)
+            strategies = optimize_strategy(conditions, compounds, top_n=TOP_N_STRATEGIES, state=state)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Invalid input", f"Check the race state: {exc}")
+            return
 
         if not strategies:
             self.input_panel.status_label.setText(
@@ -66,7 +71,13 @@ class MainWindow(QMainWindow):
             self.results_table.populate([])
             return
 
-        self.input_panel.status_label.setText(f"{len(strategies)} strategies found.")
+        if state is None:
+            self.input_panel.status_label.setText(f"{len(strategies)} strategies found.")
+        else:
+            self.input_panel.status_label.setText(
+                f"{len(strategies)} strategies found for the {conditions.race_distance - state.laps_completed} "
+                f"laps after lap {state.laps_completed}. Times are the time to finish from there."
+            )
         self.results_table.populate(strategies)
         self._plot_optimal_lap_times(strategies[0], conditions)
         self._plot_comparison(strategies)
@@ -77,18 +88,20 @@ class MainWindow(QMainWindow):
         ax = self.lap_chart.axes
         ax.clear()
 
+        laps = [stint.start_lap + i for stint in strategy.stints for i in range(stint.length)]
         lap_times = [
-            effective_lap_time(stint.compound, age, conditions)
+            effective_lap_time(stint.compound, stint.start_age + i, conditions)
             for stint in strategy.stints
-            for age in range(stint.length)
+            for i in range(stint.length)
         ]
-        ax.plot(range(1, len(lap_times) + 1), lap_times, marker="o", markersize=3, linewidth=1)
+        ax.plot(laps, lap_times, marker="o", markersize=3, linewidth=1)
 
-        # Dashed line between the last lap of one stint and the first of the next.
-        lap = 0
-        for stint in strategy.stints[:-1]:
-            lap += stint.length
-            ax.axvline(x=lap + 0.5, color="red", linestyle="--", linewidth=1)
+        # Dashed line at each pit stop. A plan that pits straight away starts with one.
+        stop_lines = [stint.start_lap - 0.5 for stint in strategy.stints[1:]]
+        if strategy.pit_before_first_stint:
+            stop_lines.insert(0, strategy.stints[0].start_lap - 0.5)
+        for x in stop_lines:
+            ax.axvline(x=x, color="red", linestyle="--", linewidth=1)
 
         ax.set_xlabel("Lap")
         ax.set_ylabel("Lap Time (s)")

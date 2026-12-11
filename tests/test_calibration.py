@@ -7,11 +7,18 @@ synthetic laps with known parameters.
 
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
 
 from calibration.fastf1_loader import clean_laps
-from calibration.fit import MIN_LAPS_PER_COMPOUND, _fit_pace_and_wear, calibrate_from_session
+from calibration.fit import (
+    ASSUMED_CLIFF_ONSET_STD_FRACTION,
+    MIN_LAPS_PER_COMPOUND,
+    _fit_pace_and_wear,
+    _stint_wear_spread,
+    calibrate_from_session,
+)
 from strategy.models import Weather
 
 FIXTURE_PATH = Path(__file__).parent / "fixtures" / "bahrain_2023_race_laps.pkl"
@@ -93,10 +100,86 @@ def test_fit_recovers_known_parameters_from_synthetic_data():
     assert wear_se["HARD"] < 1e-6
 
 
-def test_wear_rate_std_is_positive_on_real_noisy_data(laps, clean):
+def test_wear_rate_standard_error_is_positive_on_real_noisy_data(laps, clean):
     calibration = calibrate_from_session(laps, clean)
     for fit in calibration.compounds.values():
-        assert fit.wear_rate_std > 0.0
+        assert fit.wear_rate_se > 0.0
+        assert fit.wear_rate_std >= 0.0
+
+
+def stint_frame(slopes, laps_per_stint=15, noise_std=0.0, seed=0):
+    """Laps for one compound, one stint per driver, each with its own wear rate and pace offset."""
+    rng = np.random.default_rng(seed)
+    rows = []
+    for i, slope in enumerate(slopes):
+        for age in range(1, laps_per_stint + 1):
+            rows.append({
+                "Driver": f"D{i}", "Stint": 1.0, "Compound": "SOFT", "TyreLife": float(age),
+                "LapNumber": float(age + 5 * i),
+                "LapTimeSeconds": 90.0 + 0.3 * i + slope * age + rng.normal(0.0, noise_std),
+            })
+    return pd.DataFrame(rows)
+
+
+def test_stint_wear_spread_recovers_known_spread_without_noise():
+    slopes = [0.04, 0.07, 0.10, 0.13, 0.16]
+    spread = _stint_wear_spread(stint_frame(slopes), "SOFT", fuel_slope=0.0)
+
+    assert spread is not None
+    std, n_stints = spread
+    assert n_stints == 5
+    assert std == pytest.approx(np.std(slopes, ddof=1), rel=1e-6)
+
+
+def test_stint_wear_spread_ignores_the_noise_in_each_stint_slope():
+    # Every stint has the same true wear rate, so the spread between tyres is 0.
+    # Lap noise still makes the fitted slopes differ. That must not be reported as spread.
+    same = stint_frame([0.08] * 12, noise_std=0.4, seed=3)
+    spread = _stint_wear_spread(same, "SOFT", fuel_slope=0.0)
+    assert spread is not None
+    assert spread[0] < 0.01
+
+    # A real spread of 0.03 is still found through the same noise.
+    true_slopes = list(0.08 + 0.03 * np.random.default_rng(4).standard_normal(12))
+    spread = _stint_wear_spread(stint_frame(true_slopes, noise_std=0.4, seed=3), "SOFT", fuel_slope=0.0)
+    assert spread is not None
+    assert 0.015 < spread[0] < 0.05
+
+
+def test_stint_wear_spread_removes_the_fuel_trend():
+    # Every stint wears at 0.10 s per lap of age. The lap number advances at a
+    # different rate in each stint, so the fuel term of -0.05 s per lap number
+    # bends each stint's slope by a different amount. With the fuel slope
+    # supplied the stints agree. With it left at 0 they do not.
+    rows = []
+    for i in range(4):
+        for age in range(1, 16):
+            lap_number = float(age * (i + 1))
+            rows.append({
+                "Driver": f"D{i}", "Stint": 1.0, "Compound": "SOFT", "TyreLife": float(age),
+                "LapNumber": lap_number, "LapTimeSeconds": 90.0 + 0.10 * age - 0.05 * lap_number,
+            })
+    frame = pd.DataFrame(rows)
+
+    corrected = _stint_wear_spread(frame, "SOFT", fuel_slope=-0.05)
+    uncorrected = _stint_wear_spread(frame, "SOFT", fuel_slope=0.0)
+
+    assert corrected is not None and uncorrected is not None
+    assert corrected[0] == pytest.approx(0.0, abs=1e-9)
+    assert uncorrected[0] > 0.01
+
+
+def test_stint_wear_spread_needs_enough_stints_and_laps():
+    assert _stint_wear_spread(stint_frame([0.05, 0.10]), "SOFT", fuel_slope=0.0) is None
+    assert _stint_wear_spread(stint_frame([0.05, 0.10, 0.15], laps_per_stint=4), "SOFT", fuel_slope=0.0) is None
+
+
+def test_base_lap_time_is_a_realistic_lap_time(laps, clean):
+    calibration = calibrate_from_session(laps, clean)
+    lap_times = clean["LapTimeSeconds"]
+
+    # The pace intercept at lap 0 would sit about a race's worth of fuel above this.
+    assert lap_times.min() < calibration.base_lap_time < lap_times.max()
 
 
 def test_to_uncertainty_keys_by_titlecased_compound_name(laps, clean):
@@ -134,3 +217,11 @@ def test_raises_when_no_compound_has_enough_laps(laps):
     tiny_clean = clean_laps(tiny)
     with pytest.raises(ValueError):
         calibrate_from_session(tiny, tiny_clean)
+
+
+def test_cliff_onset_spread_is_an_assumed_fraction_when_the_cliff_was_not_fitted(laps, clean):
+    calibration = calibrate_from_session(laps, clean)
+
+    for fit in calibration.compounds.values():
+        assert not fit.cliff_factor_fitted  # the fixture has too few laps past the cliff
+        assert fit.cliff_onset_std == pytest.approx(ASSUMED_CLIFF_ONSET_STD_FRACTION * fit.compound.tyre_life)

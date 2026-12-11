@@ -37,21 +37,45 @@ class RaceConditions:
 
 
 @dataclass
+class RaceState:
+    """Where a race stands when the optimiser is asked for a decision.
+
+    Passed to `optimize_strategy` to plan the rest of a race that is already
+    under way. All counts are as of the end of lap `laps_completed`, with the
+    car about to start the next lap.
+    """
+    laps_completed: int
+    current_compound: str                # TyreCompound.name of the tyre on the car
+    tyre_age: int                        # laps already run on that tyre
+    stops_made: int = 0
+    compounds_used: tuple[str, ...] = () # earlier compounds, for the two-compound rule
+
+
+@dataclass
 class Stint:
     compound: TyreCompound
-    length: int       # laps
-    start_lap: int    # 1-indexed lap the stint starts on
+    length: int          # laps
+    start_lap: int       # 1-indexed lap the stint starts on
+    start_age: int = 0   # tyre age at the start. Above 0 only for the tyre already on the car in a mid-race plan.
 
 
 @dataclass
 class StrategyResult:
+    """A stint plan and its predicted time.
+
+    For a plan made at the start of a race, `total_time` is the whole race.
+    For a plan made from a `RaceState`, it is the time to finish from there,
+    and `stops` counts only the stops still to come.
+    """
     stints: list[Stint]
     total_time: float
     stops: int
+    pit_before_first_stint: bool = False  # True when a mid-race plan pits straight away
 
     @property
     def compound_sequence(self) -> str:
-        return " -> ".join(s.compound.name for s in self.stints)
+        names = " -> ".join(s.compound.name for s in self.stints)
+        return f"Pit now -> {names}" if self.pit_before_first_stint else names
 
     @property
     def stint_lengths(self) -> str:

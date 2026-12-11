@@ -12,8 +12,10 @@ getting lighter over the same laps.
 
 The other parameters are simpler estimates:
 
-- tyre life and its spread, from the stint lengths drivers actually ran
-- cliff factor, from laps run past that tyre life
+- the spread in wear rate between stints, from each stint's own fitted slope
+- tyre life, from the stint lengths drivers actually ran
+- cliff factor, from laps run past that tyre life, and the spread of the cliff lap
+  when there are enough such laps
 - pit stop loss, from the in-lap and out-lap slowdown against each driver's
   normal pace
 - lap-to-lap noise, from the regression residuals
@@ -32,8 +34,12 @@ MIN_CONFIDENT_LAPS = 30      # fewer than this and the fit is kept but flagged l
 MIN_TYRE_LIFE_RANGE = 6      # laps of tyre age spread needed to trust the intercept at age 0
 MIN_STINTS = 2               # laps from a single stint cannot be told apart from that driver's pace
 MIN_LAPS_PAST_CLIFF = 10     # laps beyond tyre_life needed to fit a cliff factor
+MIN_STINT_LAPS = 6           # clean laps a stint needs before its own wear slope is used
+MIN_STINT_AGE_RANGE = 4      # laps of tyre age a stint needs before its own wear slope is used
+MIN_STINTS_FOR_SPREAD = 3    # stints needed to estimate a spread between stints
 OUTLIER_STD_THRESHOLD = 3.0  # residuals beyond this many std devs are dropped before the refit
 DEFAULT_CLIFF_FACTOR = 0.15  # used when there is too little data past the cliff
+ASSUMED_CLIFF_ONSET_STD_FRACTION = 0.10  # cliff lap spread as a fraction of tyre life when the cliff is not fitted
 FALLBACK_PIT_LOSS_MEAN = 22.0  # used when the session has no usable pit stops
 FALLBACK_PIT_LOSS_STD = 2.0
 MAX_PLAUSIBLE_PIT_LOSS = 120.0  # s, longer than this is a penalty, red flag or data glitch
@@ -45,13 +51,15 @@ class CompoundFit:
     n_laps: int
     cliff_factor_fitted: bool  # False when DEFAULT_CLIFF_FACTOR was used
     low_confidence: bool       # thin sample: read pace_delta and wear_rate as rough
-    wear_rate_std: float       # standard error of the fitted wear rate
-    cliff_onset_std: float     # std dev of the longest stint each driver ran on this compound
+    wear_rate_std: float       # std dev of wear rate between stints, which feeds the Monte Carlo model
+    cliff_onset_std: float     # spread of the cliff lap: observed if the cliff was fitted, else assumed (10% of life)
+    wear_rate_se: float        # standard error of the mean wear rate, how well the mean is known
+    wear_spread_stints: int    # stints behind wear_rate_std, or 0 if it fell back to wear_rate_se
 
 
 @dataclass
 class SessionCalibration:
-    base_lap_time: float          # s, fastest compound's pace intercept (tyre age 0, lap number 0)
+    base_lap_time: float          # s, fastest compound at tyre age 0, at the fuel load of the middle lap
     fuel_effect_s_per_lap: float  # negative: laps get quicker as fuel burns off
     lap_time_noise_std: float
     weather: Weather
@@ -104,7 +112,9 @@ def _fit_pace_and_wear(clean: pd.DataFrame, compound_names: list[str]):
 
     Returns (pace, wear, wear_se, fuel_slope, residual_std). The first three
     are dicts keyed by compound name. `wear_se` is the standard error of each
-    wear rate, which becomes `CompoundUncertainty.wear_rate_std`.
+    mean wear rate. It says how well the mean is known, not how much one tyre
+    differs from another, so `_stint_wear_spread` supplies the Monte Carlo
+    spread when there are enough stints.
     """
     X, y = _design_matrix(clean, compound_names)
     coeffs, *_ = np.linalg.lstsq(X, y, rcond=None)
@@ -134,19 +144,59 @@ def _fit_pace_and_wear(clean: pd.DataFrame, compound_names: list[str]):
 
 
 def _tyre_life_stats(laps: pd.DataFrame, compound: str) -> tuple[int, float]:
-    """Return (tyre_life, cliff_onset_std) for a compound.
+    """Return (tyre_life, stint_length_std) for a compound.
 
     Both come from the longest tyre age each driver reached in each stint on
-    that compound. tyre_life is the 90th percentile and cliff_onset_std is the
+    that compound. tyre_life is the 90th percentile and the other value is the
     standard deviation. Uses all laps, not just clean ones, because a stint's
     length counts even when its in-lap and out-lap are excluded elsewhere.
-    The spread is a stand-in for how much the cliff lap varies between tyres.
+
+    The spread comes from strategy choices as much as from the tyre, so it is
+    only a rough stand-in for the spread of the cliff lap. The caller uses it
+    only when the cliff itself was fitted from data.
     """
     stint_max_age = laps[laps["Compound"] == compound].groupby(["Driver", "Stint"])["TyreLife"].max()
     if stint_max_age.empty:
         return 20, 2.0  # compounds are only fitted with enough laps, so this should not happen
     onset_std = float(stint_max_age.std()) if len(stint_max_age) > 1 else 0.0
     return int(np.percentile(stint_max_age, 90)), onset_std if onset_std > 0 else 2.0
+
+
+def _stint_wear_spread(clean: pd.DataFrame, compound: str, fuel_slope: float) -> tuple[float, int] | None:
+    """Spread in wear rate between stints on one compound.
+
+    Each stint with enough laps gets its own slope of fuel-corrected lap time
+    against tyre age, with its own intercept so that driver and car pace drop
+    out. The spread of those slopes is the spread between tyres. It is not the
+    standard error of the mean wear rate, which only says how well the average
+    is known and shrinks as more laps are added.
+
+    A stint's slope is itself noisy, so the mean variance of the slope
+    estimates is subtracted from the variance between slopes. If that leaves
+    nothing, the spread is 0.
+
+    Returns (std, number of stints), or None if fewer than
+    MIN_STINTS_FOR_SPREAD stints qualify.
+    """
+    subset = clean[clean["Compound"] == compound]
+    slopes, slope_variances = [], []
+    for _, stint in subset.groupby(["Driver", "Stint"]):
+        age = stint["TyreLife"].to_numpy()
+        if len(stint) < MIN_STINT_LAPS or age.max() - age.min() < MIN_STINT_AGE_RANGE:
+            continue
+        y = stint["LapTimeSeconds"].to_numpy() - fuel_slope * stint["LapNumber"].to_numpy()
+        age_centred = age - age.mean()
+        sxx = float(np.sum(age_centred ** 2))
+        slope = float(np.sum(age_centred * (y - y.mean())) / sxx)
+        residual = y - y.mean() - slope * age_centred
+        sigma2 = float(np.sum(residual ** 2) / (len(stint) - 2))
+        slopes.append(slope)
+        slope_variances.append(sigma2 / sxx)
+
+    if len(slopes) < MIN_STINTS_FOR_SPREAD:
+        return None
+    true_variance = float(np.var(slopes, ddof=1)) - float(np.mean(slope_variances))
+    return float(np.sqrt(max(true_variance, 0.0))), len(slopes)
 
 
 def _fit_cliff_factor(clean: pd.DataFrame, compound: str, tyre_life: int,
@@ -251,18 +301,21 @@ def calibrate_from_session(laps: pd.DataFrame, clean: pd.DataFrame) -> SessionCa
 
     pace, wear, wear_se, fuel_slope, noise_std = _fit_pace_and_wear(clean, compound_names)
 
-    # The fitted pace is the intercept at lap number 0, so it sits above the
-    # real lap times by about the fuel effect of one race. The deterministic
-    # model has no fuel term, so the GUI shows this value as the base lap time.
+    # The fitted pace is the intercept at lap number 0, which sits above real
+    # lap times by about a race's worth of fuel burn-off. The strategy model
+    # has no fuel term, so the base lap time is moved to the middle lap's fuel
+    # load. A modelled race total is then close to a real one.
     total_laps = int(laps["LapNumber"].max())
     fastest_pace = min(pace.values())
-    base_lap_time = fastest_pace
+    base_lap_time = fastest_pace + fuel_slope * (total_laps + 1) / 2
 
     compounds: dict[str, CompoundFit] = {}
     for name in compound_names:
-        tyre_life, onset_std = _tyre_life_stats(laps, name)
+        tyre_life, stint_length_std = _tyre_life_stats(laps, name)
         cliff_factor, cliff_fitted = _fit_cliff_factor(clean, name, tyre_life, pace[name], wear[name], fuel_slope)
+        onset_std = stint_length_std if cliff_fitted else ASSUMED_CLIFF_ONSET_STD_FRACTION * tyre_life
         n_laps = int(compound_counts[name])
+        spread = _stint_wear_spread(clean, name, fuel_slope)
 
         compounds[name] = CompoundFit(
             compound=TyreCompound(
@@ -276,8 +329,10 @@ def calibrate_from_session(laps: pd.DataFrame, clean: pd.DataFrame) -> SessionCa
             n_laps=n_laps,
             cliff_factor_fitted=cliff_fitted,
             low_confidence=_is_low_confidence(clean, laps, name, n_laps),
-            wear_rate_std=wear_se[name],
+            wear_rate_std=spread[0] if spread is not None else wear_se[name],
             cliff_onset_std=onset_std,
+            wear_rate_se=wear_se[name],
+            wear_spread_stints=spread[1] if spread is not None else 0,
         )
 
     pit_mean, pit_std, n_stops = _fit_pit_stop_loss(laps)
